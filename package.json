@@ -1,6 +1,6 @@
 {
   "name": "VidWerk",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "description": "Local Video Downloader (yt-dlp + ffmpeg) for MP4/MP3 with live progress.",
   "author": "sishanhewa",
   "main": "main.js",

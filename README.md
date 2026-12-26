@@ -20,7 +20,7 @@
 
 ## Get VidWerk
 
-**Version 3.0.0 is available from source on `main`.** The latest published installer at the time of this update is [v2.1.5](https://github.com/sishanhewa/VidWerk-Local-Video-Downloader/releases/tag/v2.1.5). Check the [Releases page](https://github.com/sishanhewa/VidWerk-Local-Video-Downloader/releases) for newer builds.
+**Version 3.0.1 is available from source on `main`.** The latest published installer at the time of this update is [v2.1.5](https://github.com/sishanhewa/VidWerk-Local-Video-Downloader/releases/tag/v2.1.5). Check the [Releases page](https://github.com/sishanhewa/VidWerk-Local-Video-Downloader/releases) for newer builds.
 
 - **Mac** — Choose the `arm64.dmg` file for Apple silicon or the `x64.dmg` file for Intel. Open the disk image and drag VidWerk to Applications.
 - **Windows** — Open the VidWerk setup executable and choose an installation folder.
@@ -38,7 +38,9 @@ Open **Supported sites** to search the list of extractors. Availability depends 
 
 - A single window groups the format, quality and destination controls. The interface follows your system’s light or dark appearance.
 - A link preview shows the title and duration. You can start downloading while VidWerk checks for more quality options.
-- VidWerk prefers direct streams at the same resolution and downloads up to six fragments at a time on supported segmented streams. It reuses recent format checks to avoid repeating the lookup.
+- Clicking **Download** keeps the current lookup running. Recent results stay in memory for three minutes.
+- For compatible YouTube files, VidWerk requests up to four parts in parallel and checks their byte ranges before combining the tracks. If the server declines range requests, VidWerk retries with the standard downloader. Segmented streams can use up to six parallel requests.
+- The progress display distinguishes stream lookup, connection, transfer and conversion. A stalled lookup stops after 40 seconds. Download speed depends on the connection and the media server.
 - The Apple silicon build includes native FFmpeg and FFprobe. The downloader and its JavaScript runtime ship with the app.
 - Each launch uses an available loopback port. A download reports success after VidWerk saves a nonempty file in the selected folder.
 

@@ -1,3 +1,4 @@
+const { selectTracks, transfer } = require("./direct");
 const express = require("express");
 const { spawn } = require("child_process");
 const path = require("path");
@@ -87,7 +88,7 @@ function getBinaries() {
         }
     }
     return {
-        ytdlp,
+        ytdlp, ffmpeg,
         runtimeArgs: [
             "--ignore-config", "--js-runtimes", `node:${node}`,
             "--ffmpeg-location", ffmpeg, "--no-playlist", "--playlist-items", "1"
@@ -167,7 +168,7 @@ function estimateBytesFromBitrateAndDuration(format, durationSec) {
  * - mac/linux: kill process group using negative PID
  */
 function killProcessTree(proc) {
-    if (!proc || proc.killed) return;
+    if (!proc || proc.killed || proc.exitCode !== null || proc.signalCode !== null) return;
     const pid = proc.pid;
     if (!pid) return;
 
@@ -185,7 +186,9 @@ function killProcessTree(proc) {
         }
 
         setTimeout(() => {
-            try { process.kill(-pid, "SIGKILL"); } catch {}
+            if (proc.exitCode === null && proc.signalCode === null) {
+                try { process.kill(-pid, "SIGKILL"); } catch {}
+            }
         }, 1000);
     }
 }
@@ -230,146 +233,177 @@ function saveDownload(tempDir, downloadsDir, type) {
 
 /* -------------------- FORMATS -------------------- */
 
-app.post("/api/formats", (req, res) => {
+function formatChoices(info) {
+    const durationSec = safeNum(info.duration) || 0;
+    const formats = Array.isArray(info.formats) ? info.formats : [];
+
+    const rawVideo = [];
+    const audio = [];
+
+    for (const f of formats) {
+        const id = f.format_id;
+        if (!id) continue;
+
+        const ext = (f.ext || "").toUpperCase();
+        const isAudioOnly = f.vcodec === "none";
+        const hasVideo = f.vcodec && f.vcodec !== "none";
+        const hasAudio = f.acodec && f.acodec !== "none";
+
+        let filesizeBytes = f.filesize || f.filesize_approx || 0;
+        if (!filesizeBytes) {
+            filesizeBytes = estimateBytesFromBitrateAndDuration(f, durationSec);
+        }
+        const sizeMiB = toMiB(filesizeBytes);
+
+        if (hasAudio && isAudioOnly) {
+            const abr = safeNum(f.abr) ? `${Math.round(f.abr)} kbps` : "audio";
+            audio.push({ id, label: `${ext} Audio (${abr})${sizeMiB ? ` • ${sizeMiB} MiB` : ""}` });
+        }
+
+        if (hasVideo) {
+            const heightRaw = safeNum(f.height) || 0;
+            const heightStd = normalizeHeight(heightRaw);
+            const fps = safeNum(f.fps) || 0;
+
+            rawVideo.push({
+                id,
+                ext,
+                direct: ["https", "http"].includes(f.protocol),
+                h264: /^avc|^h264/.test(f.vcodec),
+                hasAudio,
+                heightStd,
+                fps,
+                sizeMiB
+            });
+        }
+    }
+
+    // Some sources offer audio only as part of their combined video stream.
+    if (!audio.length) {
+        for (const format of rawVideo) {
+            if (format.hasAudio) audio.push({ id: format.id, label: `${format.ext} Audio (${format.heightStd}p source)` });
+        }
+    }
+
+    // Prefer a direct file over hundreds of small HLS requests at the same resolution.
+    function score(video) {
+        let points = video.direct ? 1000 : 0;
+        if (video.ext === "MP4") points += 500;
+        if (video.h264) points += 250;
+        if (video.hasAudio) points += 100;
+        return points + video.fps / 10;
+    }
+    const byTier = new Map();
+    for (const v of rawVideo) {
+        if (!v.heightStd) continue;
+
+        const existing = byTier.get(v.heightStd);
+        if (!existing || score(v) > score(existing)) {
+            byTier.set(v.heightStd, v);
+        }
+    }
+
+    const video = Array.from(byTier.values())
+        .sort((a, b) => b.heightStd - a.heightStd)
+        .map(v => ({
+            id: v.id,
+            hasAudio: v.hasAudio,
+            height: v.heightStd,
+            fps: v.fps,
+            label: `${v.heightStd}p ${v.ext}${v.sizeMiB ? ` • ${v.sizeMiB} MiB` : ""}`
+        }));
+
+    audio.sort((a, b) => b.label.localeCompare(a.label));
+
+    return { ok: true, video, audio, title: info.title, duration: durationSec };
+}
+
+const pending = new Map();
+function isYouTube(url) {
+    return /(^|[.])(youtube[.]com|youtu[.]be|youtube-nocookie[.]com)$/i.test(new URL(url).hostname);
+}
+
+// A preview and a download can subscribe to the same process. The last
+// subscriber leaving (cleared URL or Cancel) stops the entire process tree.
+function lookup(url, signal) {
+    const cached = getCachedFormats(url);
+    if (cached) return Promise.resolve(cached);
+    let task = pending.get(url);
+    if (!task) {
+        const { ytdlp, runtimeArgs } = getBinaries();
+        const args = [...runtimeArgs, "-j", "--simulate", "--socket-timeout", "8",
+            "--extractor-retries", "0", "--retries", "1"];
+        if (isYouTube(url)) {
+            args.push("--no-check-formats", "--extractor-args",
+                "youtube:player_skip=configs,initial_data;skip=translated_subs");
+        }
+        const proc = spawn(ytdlp, [...args, "--", url], {
+            env: getTempEnv(), detached: process.platform !== "win32"
+        });
+        task = { proc, subscribers: new Set() };
+        pending.set(url, task);
+        let stdout = "", stderr = "";
+        const complete = (error, value) => {
+            clearTimeout(timeout);
+            if (pending.get(url) !== task) return;
+            pending.delete(url);
+            for (const subscriber of task.subscribers) subscriber.finish(error, value);
+        };
+        const timeout = setTimeout(() => {
+            killProcessTree(proc);
+            complete(new Error("Video lookup timed out. Check your connection and retry."));
+        }, 40000);
+        task.timeout = timeout;
+        proc.stdout.setEncoding("utf8").on("data", chunk => stdout += chunk);
+        proc.stderr.setEncoding("utf8").on("data", chunk => stderr = (stderr + chunk).slice(-8000));
+        proc.on("error", complete);
+        proc.on("close", code => {
+            if (pending.get(url) !== task) return;
+            if (code !== 0) return complete(new Error(stderr.trim() || "Could not load the video."));
+            try {
+                const info = JSON.parse(stdout);
+                const data = formatChoices(info);
+                setCachedFormats(url, data, info);
+                complete(null, getCachedFormats(url) || { data, info: stdout });
+            } catch (error) {
+                complete(error);
+            }
+        });
+    }
+    return new Promise((resolve, reject) => {
+        const subscriber = {
+            finish(error, value) {
+                signal.removeEventListener("abort", abort);
+                task.subscribers.delete(subscriber);
+                if (error) reject(error);
+                else resolve(value);
+            }
+        };
+        function abort() {
+            subscriber.finish(signal.reason);
+            if (!task.subscribers.size && pending.get(url) === task) {
+                pending.delete(url);
+                clearTimeout(task.timeout);
+                killProcessTree(task.proc);
+            }
+        }
+        task.subscribers.add(subscriber);
+        signal.addEventListener("abort", abort, { once: true });
+        if (signal.aborted) abort();
+    });
+}
+
+app.post("/api/formats", async (req, res) => {
     const { url } = req.body;
     if (!isWebUrl(url)) return res.status(400).json({ ok: false, error: "Enter an HTTP or HTTPS video link." });
-
-    // ✅ return cached formats instantly if available
-    const cached = getCachedFormats(url);
-    if (cached) return res.json(cached.data);
-
-    const { ytdlp, runtimeArgs } = getBinaries();
-    const proc = spawn(ytdlp, [...runtimeArgs, "-j", "--skip-download", "--socket-timeout", "12", "--extractor-retries", "1", "--", url], {
-        env: getTempEnv(),
-        detached: process.platform !== "win32"
-    });
-    const timeout = setTimeout(() => {
-        res.status(504).json({ ok: false, error: "Looking up this link took too long. Check your connection and retry." });
-        killProcessTree(proc);
-    }, 29000);
-    res.on("close", () => {
-        clearTimeout(timeout);
-        if (!res.writableEnded) killProcessTree(proc);
-    });
-
-    let stdout = "";
-    let stderr = "";
-    proc.stdout.on("data", d => stdout += d.toString());
-    proc.stderr.on("data", d => stderr += d.toString());
-    proc.on("error", error => {
-        if (res.headersSent || res.destroyed) return;
-        res.status(500).json({ ok: false, error: `Could not start yt-dlp: ${error.message}` });
-    });
-
-    proc.on("close", code => {
-        if (res.headersSent || res.destroyed) return;
-        if (code !== 0) {
-            return res.json({ ok: false, error: (stderr || stdout).trim() || "yt-dlp stopped before returning formats." });
-        }
-
-        let info;
-        try {
-            info = JSON.parse(stdout.trim());
-        } catch {
-            // Try to recover JSON if yt-dlp pollutes stdout
-            const start = stdout.indexOf("{");
-            const end = stdout.lastIndexOf("}");
-            if (start !== -1 && end !== -1 && end > start) {
-                try {
-                    info = JSON.parse(stdout.slice(start, end + 1));
-                } catch {
-                    return res.json({ ok: false, error: "Could not parse yt-dlp JSON output." });
-                }
-            } else {
-                return res.json({ ok: false, error: "Could not parse yt-dlp JSON output." });
-            }
-        }
-
-        const durationSec = safeNum(info.duration) || 0;
-        const formats = Array.isArray(info.formats) ? info.formats : [];
-
-        const rawVideo = [];
-        const audio = [];
-
-        for (const f of formats) {
-            const id = f.format_id;
-            if (!id) continue;
-
-            const ext = (f.ext || "").toUpperCase();
-            const isAudioOnly = f.vcodec === "none";
-            const hasVideo = f.vcodec && f.vcodec !== "none";
-            const hasAudio = f.acodec && f.acodec !== "none";
-
-            let filesizeBytes = f.filesize || f.filesize_approx || 0;
-            if (!filesizeBytes) {
-                filesizeBytes = estimateBytesFromBitrateAndDuration(f, durationSec);
-            }
-            const sizeMiB = toMiB(filesizeBytes);
-
-            if (hasAudio && isAudioOnly) {
-                const abr = safeNum(f.abr) ? `${Math.round(f.abr)} kbps` : "audio";
-                audio.push({ id, label: `${ext} Audio (${abr})${sizeMiB ? ` • ${sizeMiB} MiB` : ""}` });
-            }
-
-            if (hasVideo) {
-                const heightRaw = safeNum(f.height) || 0;
-                const heightStd = normalizeHeight(heightRaw);
-                const fps = safeNum(f.fps) || 0;
-
-                rawVideo.push({
-                    id,
-                    ext,
-                    direct: ["https", "http"].includes(f.protocol),
-                    h264: /^avc|^h264/.test(f.vcodec),
-                    hasAudio,
-                    heightStd,
-                    fps,
-                    sizeMiB
-                });
-            }
-        }
-
-        // Some sources offer audio only as part of their combined video stream.
-        if (!audio.length) {
-            for (const format of rawVideo) {
-                if (format.hasAudio) audio.push({ id: format.id, label: `${format.ext} Audio (${format.heightStd}p source)` });
-            }
-        }
-
-        // Prefer a direct file over hundreds of small HLS requests at the same resolution.
-        function score(video) {
-            let points = video.direct ? 1000 : 0;
-            if (video.ext === "MP4") points += 500;
-            if (video.h264) points += 250;
-            if (video.hasAudio) points += 100;
-            return points + video.fps / 10;
-        }
-        const byTier = new Map();
-        for (const v of rawVideo) {
-            if (!v.heightStd) continue;
-
-            const existing = byTier.get(v.heightStd);
-            if (!existing || score(v) > score(existing)) {
-                byTier.set(v.heightStd, v);
-            }
-        }
-
-        const video = Array.from(byTier.values())
-            .sort((a, b) => b.heightStd - a.heightStd)
-            .map(v => ({
-                id: v.id,
-                hasAudio: v.hasAudio,
-                height: v.heightStd,
-                fps: v.fps,
-                label: `${v.heightStd}p ${v.ext}${v.sizeMiB ? ` • ${v.sizeMiB} MiB` : ""}`
-            }));
-
-        audio.sort((a, b) => b.label.localeCompare(a.label));
-
-        const payload = { ok: true, video, audio, title: info.title, duration: durationSec };
-        setCachedFormats(url, payload, info);
-        res.json(payload);
-    });
+    const controller = new AbortController();
+    res.on("close", () => { if (!res.writableEnded) controller.abort(); });
+    try {
+        const { data } = await lookup(url, controller.signal);
+        if (!res.destroyed) res.json(data);
+    } catch (error) {
+        if (!res.destroyed) res.json({ ok: false, error: error.message });
+    }
 });
 
 /* -------------------- PROGRESS JOBS -------------------- */
@@ -382,6 +416,7 @@ function newJob() {
     jobs[id] = {
         status: "running",
         progress: { percent: 0, speed: "", eta: "" },
+        controller: new AbortController(),
         listeners: new Set(),
         proc: null,
         result: null,
@@ -415,9 +450,10 @@ function finishJob(jobId, result) {
 
 function parseProgress(line) {
     if (!line.startsWith("vidwerk|")) return null;
-    const [, percent, speed, eta] = line.split("|").map(value => value.trim());
+    const [, percent, speed, eta, bytes] = line.split("|").map(value => value.trim());
     return {
         percent: parseFloat(percent) || 0,
+        bytes: Number(bytes) || 0,
         speed: speed?.includes("/s") ? speed : "",
         eta: /^[0-9:]+$/.test(eta) ? eta : ""
     };
@@ -461,10 +497,11 @@ app.post("/api/cancel/:jobId", (req, res) => {
     if (!job) {
         return res.status(404).json({ ok: false, error: "Job not found" });
     }
-    if (job.status !== "running" || !job.proc) {
+    if (job.status !== "running") {
         return res.json({ ok: false, error: "Job is not running" });
     }
 
+    job.controller.abort();
     killProcessTree(job.proc);
 
     job.status = "cancelled";
@@ -483,8 +520,7 @@ app.post("/api/download", (req, res) => {
         return res.status(400).json({ ok: false, error: "Choose MP4 or MP3." });
     }
     const downloadsDir = downloadFolder();
-    const { ytdlp, runtimeArgs } = getBinaries();
-    const cached = getCachedFormats(url);
+    const { ytdlp, ffmpeg, runtimeArgs } = getBinaries();
 
     const jobId = newJob();
     const job = jobs[jobId];
@@ -501,11 +537,12 @@ app.post("/api/download", (req, res) => {
     const args = [
         ...runtimeArgs,
         "-P", job.tempDir,
-        "--newline",
+        "--newline", "--socket-timeout", "10", "--retries", "2", "--fragment-retries", "2",
+        "--extractor-retries", "1", "--abort-on-unavailable-fragments",
         "--concurrent-fragments", "6",
         "--buffer-size", "256K",
         "--progress-delta", "0.3",
-        "--progress-template", "download:vidwerk|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
+        "--progress-template", "download:vidwerk|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress.downloaded_bytes)s",
         "--trim-filenames", "180",
 
         // always unique filename per run
@@ -526,58 +563,108 @@ app.post("/api/download", (req, res) => {
         args.push("-S", "res,proto,vcodec:h264,acodec:aac", "--merge-output-format", "mp4", "--remux-video", "mp4");
     }
 
-    if (cached) args.push("--load-info-json", "-");
-    else args.push("--", url);
-    const proc = spawn(ytdlp, args, {
-        env,
-        detached: process.platform !== "win32"
-    });
-
-    job.proc = proc;
-    let stderr = "";
-    let spawnError;
-    proc.on("error", error => { spawnError = error; });
-    proc.stdin.on("error", error => {
-        if (error.code !== "EPIPE") spawnError = error;
-    });
-    proc.stdin.end(cached?.info);
-    res.json({ ok: true, jobId });
-
-    createInterface({ input: proc.stdout }).on("line", line => {
-        const progress = parseProgress(line);
-        if (!progress) return;
+    const signal = job.controller.signal;
+    function report(progress) {
+        if (signal.aborted) return;
         job.progress = progress;
         push(jobId, { type: "progress", ...progress });
-    });
+    }
+    const stage = message => report({ message });
 
-    proc.stderr.on("data", d => {
-        stderr = (stderr + d.toString()).slice(-8000);
-    });
-
-    proc.on("close", code => {
-        if (job.status === "cancelled") {
-            cleanupTempDir(job.tempDir);
-            return;
-        }
-
-        let result;
-        try {
-            if (code !== 0) {
-                formatCache.delete(url);
-                throw new Error(spawnError?.message || stderr.trim() || "yt-dlp could not complete the download.");
+    function run(binary, options, input) {
+        signal.throwIfAborted();
+        return new Promise((resolve, reject) => {
+            const proc = spawn(binary, options, { env, detached: process.platform !== "win32" });
+            job.proc = proc;
+            let stderr = "", failure, watchdog;
+            function arm() {
+                clearTimeout(watchdog);
+                watchdog = setTimeout(() => {
+                    failure = new Error("The server stopped sending data. Check your connection and retry.");
+                    killProcessTree(proc);
+                }, 40000);
             }
-            const filePath = saveDownload(job.tempDir, downloadsDir, type);
-            latestDownload = filePath;
+            if (binary === ytdlp) arm();
+            proc.on("error", error => { failure = error; });
+            proc.stdin.on("error", error => { if (error.code !== "EPIPE") failure = error; });
+            proc.stdin.end(input);
+            createInterface({ input: proc.stdout }).on("line", line => {
+                const progress = parseProgress(line);
+                if (progress) {
+                    arm();
+                    report(progress);
+                } else if (/^\[(Merger|ExtractAudio|VideoRemuxer|Fixup)/.test(line)) {
+                    clearTimeout(watchdog);
+                    stage("Finishing " + type.toUpperCase() + "…");
+                } else if (line.startsWith("[download] Destination:")) {
+                    stage("Connecting to media server…");
+                }
+            });
+            proc.stderr.on("data", chunk => { stderr = (stderr + chunk).slice(-8000); });
+            proc.on("close", code => {
+                clearTimeout(watchdog);
+                job.proc = null;
+                if (failure || code !== 0) reject(failure || new Error(stderr.trim() || "Download failed."));
+                else resolve();
+            });
+        });
+    }
 
-            job.status = "done";
-            result = { type: "done", filePath };
-        } catch (error) {
-            job.status = "error";
-            result = { type: "error", message: error.message };
+    async function download() {
+        let cached = getCachedFormats(url);
+        if (!cached && (pending.has(url) || isYouTube(url))) {
+            stage("Checking available streams…");
+            cached = await lookup(url, signal);
         }
-        cleanupTempDir(job.tempDir);
-        finishJob(jobId, result);
-    });
+        signal.throwIfAborted();
+        const info = cached && JSON.parse(cached.info);
+        const tracks = info && selectTracks(info, cached.data, type, format);
+        stage("Connecting to media server…");
+        if (tracks) {
+            let inputs;
+            try {
+                inputs = await transfer(tracks, job.tempDir, signal, report);
+            } catch (error) {
+                signal.throwIfAborted();
+                if (["ENOSPC", "EACCES", "EPERM"].includes(error.code)) throw error;
+                for (const index of tracks.keys()) {
+                    fs.rmSync(path.join(job.tempDir, index + ".part"), { force: true });
+                }
+                stage("Retrying with the standard downloader…");
+            }
+            if (inputs) {
+                stage(type === "mp3" ? "Converting audio…" : "Finishing video…");
+                const title = (info.title || "Video").replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").trim();
+                let name = "";
+                for (const char of title) {
+                    if (Buffer.byteLength(name + char) > 140) break;
+                    name += char;
+                }
+                const file = path.join(job.tempDir, (name || "Video") + "-" + jobId.slice(0, 8) + "." + type);
+                const output = type === "mp3" ? ["-vn", "-codec:a", "libmp3lame", "-q:a", "0"] : ["-c", "copy"];
+                return run(ffmpeg, ["-hide_banner", "-loglevel", "error", "-nostdin",
+                    ...inputs.flatMap(input => ["-protocol_whitelist", "file", "-i", input]), ...output, file]);
+            }
+        }
+        if (cached && !info.is_live && !info.is_upcoming) args.push("--load-info-json", "-");
+        else args.push("--", url);
+        await run(ytdlp, args, cached?.info);
+    }
+
+    // Subscribe to an existing lookup before the renderer closes its preview.
+    const work = download();
+    res.json({ ok: true, jobId });
+    work.then(() => {
+        signal.throwIfAborted();
+        latestDownload = saveDownload(job.tempDir, downloadsDir, type);
+        job.status = "done";
+        finishJob(jobId, { type: "done", filePath: latestDownload });
+    }).catch(error => {
+        if (signal.aborted) return;
+        formatCache.delete(url);
+        job.status = "error";
+        finishJob(jobId, { type: "error", message: error.message });
+    }).finally(() => cleanupTempDir(job.tempDir));
 });
 
 app.use((error, req, res, next) => {

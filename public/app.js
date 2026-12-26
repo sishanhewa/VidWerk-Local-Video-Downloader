@@ -117,12 +117,12 @@ async function lookupFormats() {
     lookup = request;
     status("Checking available formats…", "lookup");
     const hint = setTimeout(() => {
-        if (lookup === request) status("Still checking formats. You can start the download now.", "lookup");
+        if (!busy && lookup === request) status("Still checking formats. You can start the download now.", "lookup");
     }, 4500);
     try {
-        const signal = AbortSignal.any([request.signal, AbortSignal.timeout(30000)]);
+        const signal = AbortSignal.any([request.signal, AbortSignal.timeout(42000)]);
         const data = await post("formats", { url: url.value.trim() }, signal);
-        if (request.signal.aborted) return;
+        if (request.signal.aborted || busy) return;
         metadata = data;
         byId("mediaTitle").textContent = data.title;
         byId("mediaTitle").title = data.title;
@@ -130,7 +130,7 @@ async function lookupFormats() {
         byId("media").hidden = !data.title;
         status();
     } catch (error) {
-        if (request.signal.aborted) return;
+        if (request.signal.aborted || busy) return;
         if (error.name === "TimeoutError") {
             status("Format check timed out. Choose a preset or try again.", "error");
         } else {
@@ -198,7 +198,15 @@ function followJob(jobId) {
     activeJob = jobId;
     cancel.hidden = false;
     const events = new EventSource("/api/progress/" + jobId);
+    let waiting, started;
+    const clock = setInterval(() => {
+        if (waiting && !cancel.disabled) {
+            const elapsed = Math.floor((Date.now() - started) / 1000);
+            status(waiting + "  ·  " + elapsed + "s", "progress");
+        }
+    }, 1000);
     function finish() {
+        clearInterval(clock);
         events.close();
         activeJob = undefined;
         setBusy(false);
@@ -206,8 +214,14 @@ function followJob(jobId) {
     events.onmessage = event => {
         const data = JSON.parse(event.data);
         if (data.type === "progress") {
+            waiting = data.message;
+            started = Date.now();
             if (data.percent > 0) progress.value = data.percent;
-            const info = [data.percent ? data.percent.toFixed(1) + "%" : "Starting download…", data.speed];
+            else progress.removeAttribute("value");
+            const bytes = data.bytes < 1048576 ? Math.ceil(data.bytes / 1024) + " KiB"
+                : (data.bytes / 1048576).toFixed(1) + " MiB";
+            const amount = data.percent >= 0.1 ? data.percent.toFixed(1) + "%" : data.bytes ? bytes : "Connecting…";
+            const info = [data.message || amount, data.speed];
             if (data.eta) info.push(data.eta + " left");
             status(info.filter(Boolean).join("  ·  "), "progress");
             return;
@@ -225,6 +239,7 @@ function followJob(jobId) {
     };
     events.onerror = () => {
         if (events.readyState === EventSource.CONNECTING) {
+            waiting = undefined;
             status("Reconnecting to download…", "progress");
             return;
         }
@@ -240,7 +255,7 @@ form.onsubmit = async event => {
         url.focus();
         return status("Enter a complete HTTP or HTTPS video link.", "error");
     }
-    stopLookup();
+    clearTimeout(timer);
     const request = {
         url: url.value.trim(),
         type: form.elements.type.value,
@@ -250,9 +265,10 @@ form.onsubmit = async event => {
     setBusy(true);
     show.hidden = true;
     progress.removeAttribute("value");
-    status("Starting download…", "progress");
+    status("Preparing download…", "progress");
     try {
         const data = await post("download", request);
+        stopLookup();
         followJob(data.jobId);
     } catch (error) {
         setBusy(false);
