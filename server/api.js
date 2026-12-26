@@ -24,51 +24,70 @@ function setCachedFormats(url, data) {
     });
 }
 
-const { app: electronApp, shell } = require("electron");
+const { app: electronApp, dialog, shell, BrowserWindow } = require("electron");
 
 const app = express();
+app.use((req, res, next) => {
+    const host = `127.0.0.1:${req.socket.localPort}`;
+    if (req.headers.host !== host || (req.headers.origin && req.headers.origin !== `http://${host}`)) {
+        return res.sendStatus(403);
+    }
+    if (req.method === "POST" && !req.is("application/json")) return res.sendStatus(415);
+    next();
+});
 app.use(express.json());
+app.get("/icon.png", (req, res) => res.sendFile(path.join(__dirname, "..", "assets", "icon.png")));
+
+let selectedFolder;
+function downloadFolder() {
+    return selectedFolder || electronApp.getPath("downloads");
+}
+
+app.get("/api/settings", (req, res) => {
+    res.json({ folder: downloadFolder(), version: electronApp.getVersion() });
+});
+
+app.post("/api/folder", async (req, res, next) => {
+    try {
+        const choice = await dialog.showOpenDialog(BrowserWindow.getFocusedWindow(), {
+            title: "Choose download folder",
+            defaultPath: downloadFolder(),
+            properties: ["openDirectory", "createDirectory"]
+        });
+        if (!choice.canceled) selectedFolder = choice.filePaths[0];
+        res.json({ ok: true, folder: downloadFolder() });
+    } catch (error) {
+        next(error);
+    }
+});
 app.use(express.static(path.join(__dirname, "..", "public")));
 
 /* -------------------- BINARIES -------------------- */
 
 function getBinaries() {
-    const base = electronApp.isPackaged
-        ? process.resourcesPath
-        : path.join(__dirname, "..");
-
-    if (process.platform === "win32") {
-        return {
-            ytdlp: path.join(base, "bin", "win", "yt-dlp.exe"),
-            ffmpeg: path.join(base, "bin", "win", "ffmpeg.exe"),
-        };
+    const win = process.platform === "win32";
+    const target = `${win ? "win" : process.platform}-${process.arch}`;
+    const bin = electronApp.isPackaged
+        ? path.join(process.resourcesPath, "bin")
+        : path.join(__dirname, "..", ".cache", "tools", target);
+    const executable = name => path.join(bin, win ? name + ".exe" : name);
+    const ytdlp = executable("yt-dlp");
+    const ffmpeg = executable("ffmpeg");
+    const node = executable("node");
+    for (const file of [ytdlp, ffmpeg, node]) {
+        try {
+            fs.accessSync(file, fs.constants.X_OK);
+        } catch {
+            throw new Error(`Cannot run ${path.basename(file)}. Reinstall VidWerk to restore it.`);
+        }
     }
-
-    const ytdlp = path.join(base, "bin", "mac", "yt-dlp_macos");
-    const ffmpeg = path.join(base, "bin", "mac", "ffmpeg_macos");
-
-    if (fs.existsSync(ytdlp)) fs.chmodSync(ytdlp, 0o755);
-    if (fs.existsSync(ffmpeg)) fs.chmodSync(ffmpeg, 0o755);
-
-    return { ytdlp, ffmpeg };
-}
-
-function binariesExist(res, ytdlp, ffmpeg) {
-    if (!fs.existsSync(ytdlp)) {
-        res.status(500).json({
-            ok: false,
-            error: "yt-dlp binary missing in bin/mac or bin/win."
-        });
-        return false;
-    }
-    if (!fs.existsSync(ffmpeg)) {
-        res.status(500).json({
-            ok: false,
-            error: "ffmpeg binary missing in bin/mac or bin/win."
-        });
-        return false;
-    }
-    return true;
+    return {
+        ytdlp,
+        runtimeArgs: [
+            "--ignore-config", "--js-runtimes", `node:${node}`,
+            "--ffmpeg-location", ffmpeg, "--no-playlist", "--playlist-items", "1"
+        ]
+    };
 }
 
 /* -------------------- PYINSTALLER TEMP FIX -------------------- */
@@ -98,6 +117,10 @@ function getTempEnv() {
 }
 
 /* -------------------- HELPERS -------------------- */
+
+function isWebUrl(url) {
+    return typeof url === "string" && URL.canParse(url) && /^https?:\/\//i.test(url);
+}
 
 function toMiB(bytes) {
     if (!bytes || bytes <= 0) return null;
@@ -184,64 +207,59 @@ function cleanupTempDir(dir) {
     } catch {}
 }
 
-/** Move finished files from hidden temp -> Downloads */
-function moveFinishedToDownloads(tempDir, downloadsDir) {
-    if (!fs.existsSync(tempDir)) return [];
-
-    const files = fs.readdirSync(tempDir);
-
-    const finished = files.filter(f =>
-        !f.endsWith(".part") &&
-        !f.endsWith(".ytdl") &&
-        !f.endsWith(".tmp") &&
-        !f.endsWith(".webm.part") &&
-        !f.endsWith(".mp4.part")
-    );
-
-    const moved = [];
-    for (const file of finished) {
-        const src = path.join(tempDir, file);
-        const dest = path.join(downloadsDir, file);
-
-        try {
-            fs.renameSync(src, dest);
-            moved.push(dest);
-        } catch {
-            try {
-                fs.copyFileSync(src, dest);
-                fs.unlinkSync(src);
-                moved.push(dest);
-            } catch {}
-        }
+// Publish only the final converted file. A failed copy must never look like a successful download.
+function saveDownload(tempDir, downloadsDir, type) {
+    const file = fs.readdirSync(tempDir).find(name => name.endsWith("." + type));
+    if (!file) throw new Error(`No finished ${type.toUpperCase()} file was produced.`);
+    const source = path.join(tempDir, file);
+    const target = path.join(downloadsDir, file);
+    if (!fs.statSync(source).size) throw new Error("The downloaded file is empty.");
+    try {
+        fs.linkSync(source, target);
+    } catch (error) {
+        if (error.code === "EEXIST") throw error;
+        fs.copyFileSync(source, target, fs.constants.COPYFILE_EXCL);
     }
-
-    return moved;
+    return target;
 }
 
 /* -------------------- FORMATS -------------------- */
 
 app.post("/api/formats", (req, res) => {
     const { url } = req.body;
-    if (!url) return res.status(400).json({ ok: false, error: "Missing url" });
+    if (!isWebUrl(url)) return res.status(400).json({ ok: false, error: "Enter an HTTP or HTTPS video link." });
 
     // ✅ return cached formats instantly if available
     const cached = getCachedFormats(url);
     if (cached) return res.json(cached);
 
-    const { ytdlp, ffmpeg } = getBinaries();
-    if (!binariesExist(res, ytdlp, ffmpeg)) return;
-
-    // Faster than -J: single JSON line + no download
-    const proc = spawn(ytdlp, ["-j", "--skip-download", "--no-playlist", url], { env: getTempEnv() });
+    const { ytdlp, runtimeArgs } = getBinaries();
+    const proc = spawn(ytdlp, [...runtimeArgs, "-j", "--skip-download", "--socket-timeout", "12", "--extractor-retries", "1", "--", url], {
+        env: getTempEnv(),
+        detached: process.platform !== "win32"
+    });
+    const timeout = setTimeout(() => {
+        res.status(504).json({ ok: false, error: "Looking up this link took too long. Check your connection and retry." });
+        killProcessTree(proc);
+    }, 29000);
+    res.on("close", () => {
+        clearTimeout(timeout);
+        if (!res.writableEnded) killProcessTree(proc);
+    });
 
     let stdout = "";
     let stderr = "";
     proc.stdout.on("data", d => stdout += d.toString());
     proc.stderr.on("data", d => stderr += d.toString());
+    proc.on("error", error => {
+        if (res.headersSent || res.destroyed) return;
+        res.status(500).json({ ok: false, error: `Could not start yt-dlp: ${error.message}` });
+    });
 
     proc.on("close", code => {
+        if (res.headersSent || res.destroyed) return;
         if (code !== 0) {
-            return res.json({ ok: false, error: stderr || stdout });
+            return res.json({ ok: false, error: (stderr || stdout).trim() || "yt-dlp stopped before returning formats." });
         }
 
         let info;
@@ -283,13 +301,9 @@ app.post("/api/formats", (req, res) => {
             }
             const sizeMiB = toMiB(filesizeBytes);
 
-            if (isAudioOnly) {
+            if (hasAudio && isAudioOnly) {
                 const abr = safeNum(f.abr) ? `${Math.round(f.abr)} kbps` : "audio";
-                audio.push({
-                    id,
-                    label: `${ext} Audio (${abr})${sizeMiB ? ` • ${sizeMiB} MiB` : ""}`
-                });
-                continue;
+                audio.push({ id, label: `${ext} Audio (${abr})${sizeMiB ? ` • ${sizeMiB} MiB` : ""}` });
             }
 
             if (hasVideo) {
@@ -306,6 +320,13 @@ app.post("/api/formats", (req, res) => {
                     filesizeBytes,
                     sizeMiB
                 });
+            }
+        }
+
+        // Some sources offer audio only as part of their combined video stream.
+        if (!audio.length) {
+            for (const format of rawVideo) {
+                if (format.hasAudio) audio.push({ id: format.id, label: `${format.ext} Audio (${format.heightStd}p source)` });
             }
         }
 
@@ -346,7 +367,7 @@ app.post("/api/formats", (req, res) => {
 
         audio.sort((a, b) => b.label.localeCompare(a.label));
 
-        const payload = { ok: true, video, audio };
+        const payload = { ok: true, video, audio, title: info.title, duration: durationSec };
         setCachedFormats(url, payload);
         res.json(payload);
     });
@@ -355,6 +376,7 @@ app.post("/api/formats", (req, res) => {
 /* -------------------- PROGRESS JOBS -------------------- */
 
 const jobs = Object.create(null);
+let latestDownload;
 
 function newJob() {
     const id = crypto.randomBytes(8).toString("hex");
@@ -363,7 +385,7 @@ function newJob() {
         progress: { percent: 0, speed: "", eta: "" },
         listeners: new Set(),
         proc: null,
-        cancelled: false,
+        result: null,
         tempDir: null
     };
     return id;
@@ -383,6 +405,15 @@ function closeListeners(jobId) {
     job.listeners.clear();
 }
 
+function finishJob(jobId, result) {
+    const job = jobs[jobId];
+    job.result = result;
+    job.proc = null;
+    push(jobId, result);
+    closeListeners(jobId);
+    setTimeout(() => delete jobs[jobId], 5 * 60 * 1000).unref();
+}
+
 function parseProgress(line) {
     const m = line.match(/\[download\]\s+(\d{1,3}\.?\d*)%.*?at\s+([^\s]+).*?ETA\s+([0-9:]+)/i);
     if (!m) return null;
@@ -398,55 +429,25 @@ app.get("/api/progress/:jobId", (req, res) => {
     res.setHeader("Content-Type", "text/event-stream");
     res.setHeader("Cache-Control", "no-cache");
     res.setHeader("Connection", "keep-alive");
+    if (job.result) return res.end(`data: ${JSON.stringify(job.result)}\n\n`);
     res.flushHeaders?.();
 
     job.listeners.add(res);
-    push(req.params.jobId, { type: "progress", ...job.progress });
+    res.write(`data: ${JSON.stringify({ type: "progress", ...job.progress })}\n\n`);
 
-    req.on("close", () => job.listeners.delete(res));
+    res.on("close", () => job.listeners.delete(res));
 });
 
 /* -------------------- REVEAL IN FOLDER -------------------- */
 
 app.post("/api/reveal", (req, res) => {
     const { filePath } = req.body;
-    if (!filePath) {
-        return res.status(400).json({ ok: false, error: "Missing filePath" });
+    if (!filePath || filePath !== latestDownload || !fs.existsSync(filePath)) {
+        return res.status(404).json({ ok: false, error: "This file is no longer available." });
     }
-
-    try {
-        const folder = path.dirname(filePath);
-
-        if (process.platform === "win32") {
-            // ✅ Explorer: open and select + bring to front reliably
-            spawn("explorer.exe", ["/select,", filePath]);
-            return res.json({ ok: true });
-        }
-
-        if (process.platform === "darwin") {
-            // ✅ Finder: open folder first so it comes to front
-            shell.openPath(folder).then(() => {
-                // then highlight (small delay helps Finder focus)
-                setTimeout(() => {
-                    shell.showItemInFolder(filePath);
-                }, 250);
-            });
-
-            return res.json({ ok: true });
-        }
-
-        // ✅ Linux fallback: open folder, then try highlight
-        shell.openPath(folder).then(() => {
-            setTimeout(() => shell.showItemInFolder(filePath), 250);
-        });
-
-        return res.json({ ok: true });
-
-    } catch (e) {
-        return res.status(500).json({ ok: false, error: e.message });
-    }
+    shell.showItemInFolder(filePath);
+    res.json({ ok: true });
 });
-
 
 /* -------------------- CANCEL DOWNLOAD -------------------- */
 
@@ -461,15 +462,10 @@ app.post("/api/cancel/:jobId", (req, res) => {
         return res.json({ ok: false, error: "Job is not running" });
     }
 
-    job.cancelled = true;
-
     killProcessTree(job.proc);
 
     job.status = "cancelled";
-    push(jobId, { type: "cancelled" });
-    closeListeners(jobId);
-
-    cleanupTempDir(job.tempDir);
+    finishJob(jobId, { type: "cancelled" });
 
     res.json({ ok: true });
 });
@@ -477,47 +473,63 @@ app.post("/api/cancel/:jobId", (req, res) => {
 /* -------------------- DOWNLOAD (ASYNC + PROGRESS) -------------------- */
 
 app.post("/api/download", (req, res) => {
-    const { url, format, type, hasAudio } = req.body;
-    if (!url) return res.status(400).json({ ok: false, error: "Missing url" });
+    const { url, format = "", type = "mp4", hasAudio } = req.body;
+    if (!isWebUrl(url)) return res.status(400).json({ ok: false, error: "Enter an HTTP or HTTPS video link." });
 
-    const downloadsDir = path.join(os.homedir(), "Downloads");
-    const { ytdlp, ffmpeg } = getBinaries();
-    if (!binariesExist(res, ytdlp, ffmpeg)) return;
+    if (!["mp4", "mp3"].includes(type) || typeof format !== "string") {
+        return res.status(400).json({ ok: false, error: "Choose MP4 or MP3." });
+    }
+    const downloadsDir = downloadFolder();
+    const { ytdlp, runtimeArgs } = getBinaries();
+
 
     const jobId = newJob();
-    res.json({ ok: true, jobId });
-
     const job = jobs[jobId];
-    job.tempDir = makeJobTempDir(jobId);
+    let env;
+    try {
+        fs.mkdirSync(downloadsDir, { recursive: true });
+        env = getTempEnv();
+        job.tempDir = makeJobTempDir(jobId);
+    } catch (error) {
+        delete jobs[jobId];
+        return res.status(500).json({ ok: false, error: `Could not prepare the download: ${error.message}` });
+    }
 
     const args = [
-        url,
+        ...runtimeArgs,
         "-P", job.tempDir,
-        "--ffmpeg-location", ffmpeg,
-        "--no-playlist",
         "--newline",
+        "--trim-filenames", "180",
 
         // always unique filename per run
-        "-o", "%(title)s-%(id)s-%(epoch)s.%(ext)s"
+        "-o", `%(title).140B-${jobId.slice(0, 8)}.%(ext)s`
     ];
 
     if (type === "mp3") {
+        if (format) args.push("-f", format);
         args.push("-x", "--audio-format", "mp3", "--audio-quality", "0");
-    } else if (format) {
-        if (hasAudio) {
-            args.push("-f", format);
-        } else {
-            args.push("-f", `${format}+bestaudio/best`);
-            args.push("--merge-output-format", "mp4");
+    } else {
+        const preset = /^max-(2160|1440|1080|720|480|360)$/.exec(format);
+        if (preset) {
+            const limit = preset[1];
+            args.push("-f", `bv[height<=${limit}]+ba/b[height<=?${limit}]/bv[height<=?${limit}]`);
+        } else if (format) {
+            args.push("-f", hasAudio ? format : `${format}+ba[ext=m4a]/${format}+ba/${format}`);
         }
+        args.push("-S", "vcodec:h264,acodec:aac", "--merge-output-format", "mp4", "--remux-video", "mp4");
     }
 
+    args.push("--", url);
     const proc = spawn(ytdlp, args, {
-        env: getTempEnv(),
+        env,
         detached: process.platform !== "win32"
     });
 
     job.proc = proc;
+    let stderr = "";
+    let spawnError;
+    proc.on("error", error => { spawnError = error; });
+    res.json({ ok: true, jobId });
 
     proc.stdout.on("data", d => {
         for (const line of d.toString().split("\n").filter(Boolean)) {
@@ -530,34 +542,37 @@ app.post("/api/download", (req, res) => {
     });
 
     proc.stderr.on("data", d => {
-        const line = d.toString();
-        push(jobId, { type: "errorLine", line });
+        stderr = (stderr + d.toString()).slice(-8000);
     });
 
     proc.on("close", code => {
-        if (job.cancelled) return;
-
-        if (code === 0) {
-            const movedFiles = moveFinishedToDownloads(job.tempDir, downloadsDir);
+        if (job.status === "cancelled") {
             cleanupTempDir(job.tempDir);
+            return;
+        }
+
+        let result;
+        try {
+            if (code !== 0) {
+                throw new Error(spawnError?.message || stderr.trim() || "yt-dlp could not complete the download.");
+            }
+            const filePath = saveDownload(job.tempDir, downloadsDir, type);
+            latestDownload = filePath;
 
             job.status = "done";
-            push(jobId, {
-                type: "done",
-                filePath: movedFiles[0] || null
-            });
-        } else {
-            cleanupTempDir(job.tempDir);
-
+            result = { type: "done", filePath };
+        } catch (error) {
             job.status = "error";
-            push(jobId, { type: "error", message: "Download failed." });
+            result = { type: "error", message: error.message };
         }
-        closeListeners(jobId);
+        cleanupTempDir(job.tempDir);
+        finishJob(jobId, result);
     });
 });
 
-/* -------------------- LISTEN -------------------- */
-
-app.listen(8787, "127.0.0.1", () => {
-    // console.log("Server running at http://127.0.0.1:8787");
+app.use((error, req, res, next) => {
+    if (res.headersSent) return next(error);
+    res.status(error.status || 500).json({ ok: false, error: error.message });
 });
+
+module.exports = app;

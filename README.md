@@ -1,6 +1,4 @@
-# 🎥 VidWerk – Local Video Downloader
-
-![VidWerk – Local Video Downloader UI](assets/screenshots/poster.png)
+# 🎥 VidWerk 3 – Local Video Downloader
 
 ---
 
@@ -11,9 +9,7 @@ Download videos or audio from YouTube, Facebook, Instagram, TikTok and **1000+ s
 
 ## 🖼️ Screenshot
 
-![VidWerk – Local Video Downloader UI](assets/screenshots/ui.png)
-
-![VidWerk – Local Video Downloader UI](assets/screenshots/ui2.png)
+![VidWerk 3 with video and audio options](assets/screenshots/vidwerk-3.png)
 
 ---
 
@@ -27,23 +23,15 @@ Download videos or audio from YouTube, Facebook, Instagram, TikTok and **1000+ s
 - **Cancel download anytime**
 - **Duplicate downloads allowed** (auto-renames)
 - **Show in folder after download**
-- **Works fully offline after install**
-- **Bundled yt-dlp + ffmpeg** (no extra installs)
+- **Choose a destination folder** for the current session
+- **Light and dark appearances** follow the system setting
+- **Bundled yt-dlp, Node.js and FFmpeg** with native Apple Silicon support
 
 ---
 
 ## 📥 Download
 
-Download the latest installers from the GitHub Releases page:
-
-➡️ **[Download Latest Release](https://github.com/sishanhewa/Local-Video-Downloader/releases/latest)**
-
-### macOS
-- **Apple Silicon (M1/M2/M3):** `VidWerk-2.0.5-arm64.dmg`
-- **Intel Mac:** `VidWerk-2.0.5-x64.dmg`
-
-### Windows
-- `VidWerk-Setup-2.0.5.exe`
+[Browse published installers on GitHub](https://github.com/sishanhewa/VidWerk-Local-Video-Downloader/releases). The development branch may be ahead of the latest installer.
 
 ---
 
@@ -88,16 +76,18 @@ Sometimes Windows marks files from the internet as “unsafe.” You can unblock
 
 ### 1. Clone repo
 ```bash
-git clone https://github.com/sishanhewa/Local-Video-Downloader.git
-cd Local-Video-Downloader
+git clone https://github.com/sishanhewa/VidWerk-Local-Video-Downloader.git
+cd VidWerk-Local-Video-Downloader
 ```
 
 ### 2. Install dependencies
 ```bash
-npm install
+npm ci
 ```
 
 ### 3. Run in dev mode
+
+The first launch or build uses curl and tar to prepare the target platform’s tools. VidWerk verifies downloaded files against the SHA-256 checksums in `prepare-tools.js` and caches them in `.cache/`.
 ```bash
 npm run dev
 ```
@@ -134,8 +124,9 @@ dist/
 VidWerk-Local-Video-Downloader/
 ├─ assets/              # icons (.png / .icns / .ico)
 ├─ bin/
-│  ├─ mac/              # yt-dlp + ffmpeg mac binaries
-│  └─ win/              # yt-dlp + ffmpeg windows binaries
+│  ├─ mac/              # Intel Mac FFmpeg
+│  └─ win/              # Windows FFmpeg
+├─ prepare-tools.js     # prepare verified platform binaries
 ├─ public/              # frontend UI
 │  ├─ index.html
 │  ├─ app.js
@@ -151,21 +142,16 @@ VidWerk-Local-Video-Downloader/
 
 ## 🛠 Troubleshooting
 
-### No sound in MP4?
-Not anymore — MP4 automatically merges best audio.  
-If still an issue, confirm **ffmpeg.exe** exists in:
+### A download failed
 
-```
-bin/win/ffmpeg.exe
-```
+Expand **Show details** for the error from the downloader. For a save error, choose a writable folder with enough free space and retry.
 
 ### Formats missing size?
 Some formats don’t report size.  
 We estimate size using bitrate + duration, so you should still see sizes for most entries.
 
 ### Cancel leaves temp files?
-Cancelled downloads may leave `.part` files occasionally.  
-They are safe to delete manually — future versions will auto-clean them.
+VidWerk cleans up temporary files after the cancelled downloader exits.
 
 ---
 

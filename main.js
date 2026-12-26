@@ -1,37 +1,32 @@
-const { app, BrowserWindow, shell } = require("electron");
+const { app, BrowserWindow, dialog, shell } = require("electron");
 app.setName("VidWerk");
 const path = require("path");
-const http = require("http");
+const api = require("./server/api");
 
-// Start Express server (api.js calls app.listen)
-require(path.join(__dirname, "server", "api.js"));
-
-const SERVER_URL = "http://127.0.0.1:8787";
+let serverUrl;
 let mainWindow = null;
 
-function waitForServer(retries = 40, delayMs = 300) {
+function startServer() {
     return new Promise((resolve, reject) => {
-        const tryOnce = () => {
-            const req = http.get(SERVER_URL, res => {
-                res.resume();
-                resolve();
-            });
-            req.on("error", () => {
-                if (retries <= 0) return reject(new Error("Server did not start in time"));
-                retries--;
-                setTimeout(tryOnce, delayMs);
-            });
-        };
-        tryOnce();
+        const server = api.listen(0, "127.0.0.1", () => {
+            serverUrl = `http://127.0.0.1:${server.address().port}`;
+            resolve();
+        });
+        server.once("error", reject);
     });
+}
+
+function openExternal(url) {
+    if (/^(https?:\/\/|mailto:)/i.test(url)) shell.openExternal(url).catch(console.error);
 }
 
 async function createMainWindow() {
     mainWindow = new BrowserWindow({
-        width: 1100,
-        height: 720,
-        minWidth: 900,
-        minHeight: 600,
+        width: 770,
+        height: 680,
+        minWidth: 460,
+        minHeight: 550,
+        titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "default",
         show: false,
         title: "VidWerk",
         autoHideMenuBar: true,
@@ -42,14 +37,11 @@ async function createMainWindow() {
         }
     });
 
-    await waitForServer();
-    mainWindow.loadURL(SERVER_URL);
-
     // ✅ Open any external links in the user's default browser
     mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-        const isLocal = url.startsWith(SERVER_URL);
+        const isLocal = new URL(url).origin === serverUrl;
         if (!isLocal) {
-            shell.openExternal(url);
+            openExternal(url);
             return { action: "deny" };
         }
         return { action: "allow" };
@@ -57,22 +49,29 @@ async function createMainWindow() {
 
     // ✅ Prevent navigation away from app; open external URLs in default browser
     mainWindow.webContents.on("will-navigate", (event, url) => {
-        const isLocal = url.startsWith(SERVER_URL);
+        const isLocal = new URL(url).origin === serverUrl;
         if (!isLocal) {
             event.preventDefault();
-            shell.openExternal(url);
+            openExternal(url);
         }
     });
 
-    mainWindow.once("ready-to-show", () => {
-        mainWindow.show();
-    });
+    mainWindow.once("ready-to-show", () => mainWindow?.show());
 
     // If user closes window → quit everything
     mainWindow.on("closed", () => {
         mainWindow = null;
         app.quit();
     });
+
+    await mainWindow.loadURL(serverUrl);
+}
+
+function reportStartupError(error) {
+    // Reloading a window can supersede its first navigation.
+    if (error.code === "ERR_ABORTED" && mainWindow) return;
+    dialog.showErrorBox("VidWerk could not start", error.message);
+    app.quit();
 }
 
 // ✅ Single instance (clicking app icon focuses same window)
@@ -87,20 +86,19 @@ if (!gotLock) {
             mainWindow.focus();
         }
     });
+
+    app.whenReady().then(startServer).then(createMainWindow).catch(reportStartupError);
+
+    app.on("activate", () => {
+        if (!serverUrl) return;
+        if (!mainWindow) createMainWindow().catch(reportStartupError);
+        else {
+            mainWindow.show();
+            mainWindow.focus();
+        }
+    });
+
+    app.on("window-all-closed", () => {
+        if (process.platform !== "darwin") app.quit();
+    });
 }
-
-app.whenReady().then(createMainWindow);
-
-// macOS dock click opens/focuses same window
-app.on("activate", () => {
-    if (!mainWindow) createMainWindow();
-    else {
-        mainWindow.show();
-        mainWindow.focus();
-    }
-});
-
-// On Windows/Linux quit when all windows closed
-app.on("window-all-closed", () => {
-    if (process.platform !== "darwin") app.quit();
-});

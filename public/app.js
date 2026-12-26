@@ -1,299 +1,315 @@
-// public/app.js
+const byId = id => document.getElementById(id);
+const form = byId("downloadForm");
+const url = byId("url");
+const quality = byId("quality");
+const download = byId("downloadBtn");
+const cancel = byId("cancelBtn");
+const show = byId("showBtn");
+const feedback = byId("feedback");
+const progress = byId("progressBar");
+const details = feedback.querySelector("details");
+const isMac = navigator.platform.startsWith("Mac");
 
-const urlEl = document.getElementById("url");
-const typeEl = document.getElementById("type");
-const qualityEl = document.getElementById("quality");
-const downloadBtn = document.getElementById("downloadBtn");
-const cancelBtn = document.getElementById("cancelBtn");
-const showBtn = document.getElementById("showBtn");
-const pasteBtn = document.getElementById("pasteBtn");
-const qualitySpinner = document.getElementById("qualitySpinner");
+let lookup;
+let timer;
+let metadata;
+let activeJob;
+let lastFile;
+let busy = false;
 
-const progressBar = document.getElementById("progressBar");
-const progressText = document.getElementById("progressText");
+for (const icon of document.querySelectorAll("svg")) icon.setAttribute("aria-hidden", "true");
+show.textContent = isMac ? "Show in Finder" : "Show in Folder";
 
-let debounceTimer = null;
-let lastUrlLoaded = "";
-let currentJobId = null;
-let currentEventSource = null;
-let lastFilePath = null;       // for "Show in Folder"
-
-/* ------------------------ QUALITIES AUTO-LOAD ------------------------ */
-
-function setLoadingQualities(isLoading) {
-    if (isLoading) {
-        // Only reset dropdown when starting to load
-        qualityEl.disabled = true;
-        qualityEl.innerHTML = `<option>Loading qualities…</option>`;
-    } else {
-        // When done loading, DO NOT overwrite options
-        qualityEl.disabled = false;
-    }
-
-    if (qualitySpinner) {
-        qualitySpinner.classList.toggle("hidden", !isLoading);
-    }
+async function post(endpoint, body = {}, signal) {
+    const response = await fetch("/api/" + endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal
+    });
+    const data = await response.json();
+    if (!data.ok) throw new Error(data.error || "VidWerk could not complete this request.");
+    return data;
 }
 
-async function fetchQualities(url) {
-    setLoadingQualities(true);
-    setStatus("Fetching formats...");
+function status(message = "", state = "", diagnostic = "") {
+    byId("retryBtn").hidden = true;
+    feedback.hidden = !message;
+    feedback.dataset.state = state;
+    byId("progressText").textContent = message;
+    progress.hidden = state !== "progress";
+    details.hidden = !diagnostic;
+    details.open = false;
+    details.querySelector("pre").textContent = diagnostic;
+}
 
+function showError(error) {
+    const diagnostic = error.message;
+    const reason = diagnostic.split("\n").find(line => line.startsWith("ERROR:")) || diagnostic;
+    let message = reason.replace(/^ERROR:\s*(?:\[[^\]]+\]\s*)?/, "");
+    if (/HTTP Error 404/i.test(reason)) message = "Video not found. Check the link and try again.";
+    else if (/unsupported url/i.test(reason)) message = "This link is unsupported. Try a direct video link.";
+    else if (/sign in|login required/i.test(reason)) message = "This video requires sign-in. Try a public link.";
+    else if (/timed out|resolve host|network is unreachable|failed to fetch/i.test(reason)) {
+        message = "Couldn’t connect. Check your connection and try again.";
+    } else if (/EACCES|EPERM|ENOSPC/i.test(reason)) {
+        message = "Couldn’t save the file. Check available space or choose another folder.";
+    } else if (message.length > 175) message = "Couldn’t process this link. Check the details and try again.";
+    status(message, "error", message === diagnostic ? "" : diagnostic);
+}
+
+function setFolder(folder) {
+    byId("folderName").textContent = folder.split(/[\\/]/).filter(Boolean).pop() || folder;
+    byId("folderBtn").title = folder;
+}
+
+fetch("/api/settings").then(response => response.json()).then(settings => {
+    byId("version").textContent = "Version " + settings.version;
+    setFolder(settings.folder);
+}).catch(showError);
+
+byId("folderBtn").onclick = async () => {
     try {
-        const res = await fetch("/api/formats", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ url })
-        });
+        const data = await post("folder");
+        setFolder(data.folder);
+    } catch (error) {
+        showError(error);
+    }
+};
 
-        const data = await res.json();
+function validLink() {
+    const value = url.value.trim();
+    return /^https?:\/\//i.test(value) && URL.canParse(value);
+}
 
-        if (!data.ok) {
-            setStatus(data.error || "Failed to load formats.");
-            setLoadingQualities(false);
-            return;
+function updateChoices(preservePreset = false) {
+    const video = form.elements.type.value === "mp4";
+    const options = video ? metadata?.video : metadata?.audio;
+    const previous = preservePreset ? quality.value : "";
+    quality.replaceChildren(new Option("Best available", ""));
+    if (video && validLink()) {
+        for (const height of [2160, 1440, 1080, 720, 480, 360]) {
+            const value = "max-" + height;
+            if (!options?.length || previous === value) {
+                quality.add(new Option(`Up to ${height}p`, value));
+            }
         }
-
-        const type = typeEl.value;
-        const formats = type === "mp3" ? data.audio : data.video;
-
-        qualityEl.innerHTML = "";
-        formats.forEach((f) => {
-            const opt = document.createElement("option");
-            opt.value = f.id;
-            opt.textContent = f.label;           // already standardized by backend
-            opt.dataset.hasAudio = f.hasAudio ? "1" : "0"; // only for video formats
-            qualityEl.appendChild(opt);
-        });
-
-        qualityEl.disabled = false;
-        setLoadingQualities(false); // hide spinner after formats load
-        setStatus("Ready");
-    } catch (e) {
-        setStatus("Failed to load formats.");
-        setLoadingQualities(false);
     }
+    for (const format of options || []) {
+        const option = new Option(format.label, format.id);
+        option.dataset.hasAudio = String(Boolean(format.hasAudio));
+        quality.add(option);
+    }
+    if (previous) quality.value = previous;
+    quality.disabled = quality.length === 1;
 }
 
-function maybeAutoLoad() {
-    const url = urlEl.value.trim();
-    // avoid hitting backend on partial text
-    if (!url || url === lastUrlLoaded) return;
-    if (!/^https?:\/\//i.test(url)) return;
-
-    lastUrlLoaded = url;
-    fetchQualities(url);
+function duration(seconds) {
+    if (!seconds) return "";
+    const hours = Math.floor(seconds / 3600);
+    const minutes = Math.floor(seconds / 60) % 60;
+    const remainder = String(Math.floor(seconds % 60)).padStart(2, "0");
+    return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${remainder}` : `${minutes}:${remainder}`;
 }
 
-async function pasteFromClipboard() {
+async function lookupFormats() {
+    const request = new AbortController();
+    lookup = request;
+    status("Checking available formats…", "lookup");
+    const hint = setTimeout(() => {
+        if (lookup === request) status("Still checking formats. You can start the download now.", "lookup");
+    }, 4500);
     try {
-        const text = await navigator.clipboard.readText();
-        if (text) {
-            const cleaned = text.trim();
-            urlEl.value = cleaned;
-            lastUrlLoaded = ""; // force refresh even if same link
-            fetchQualities(cleaned); // immediate (no debounce)
+        const signal = AbortSignal.any([request.signal, AbortSignal.timeout(30000)]);
+        const data = await post("formats", { url: url.value.trim() }, signal);
+        if (request.signal.aborted) return;
+        metadata = data;
+        byId("mediaTitle").textContent = data.title;
+        byId("mediaTitle").title = data.title;
+        byId("duration").textContent = duration(data.duration);
+        byId("media").hidden = !data.title;
+        status();
+    } catch (error) {
+        if (request.signal.aborted) return;
+        if (error.name === "TimeoutError") {
+            status("Format check timed out. Choose a preset or try again.", "error");
         } else {
-            urlEl.focus();
+            showError(error);
         }
-    } catch (e) {
-        urlEl.focus();
-        alert("Clipboard access blocked. Paste manually (Ctrl+V / Cmd+V).\n\nIf this is the packaged app, macOS may require permissions.");
+        byId("retryBtn").hidden = false;
+    } finally {
+        clearTimeout(hint);
+        if (lookup === request) {
+            lookup = undefined;
+            updateChoices(true);
+        }
     }
 }
 
-pasteBtn?.addEventListener("click", pasteFromClipboard);
-
-urlEl.addEventListener("input", () => {
-    clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(maybeAutoLoad, 900);
-});
-
-typeEl.addEventListener("change", () => {
-    const url = urlEl.value.trim();
-    if (url) fetchQualities(url);
-});
-
-/* ------------------------ PROGRESS UI ------------------------ */
-
-function resetProgress() {
-    if (progressBar) progressBar.style.width = "0%";
-    lastFilePath = null;
-    hideShowButton();
+function stopLookup() {
+    clearTimeout(timer);
+    lookup?.abort();
+    lookup = undefined;
 }
 
-function setStatus(text) {
-    if (progressText) progressText.textContent = text;
+function linkChanged() {
+    stopLookup();
+    metadata = undefined;
+    show.hidden = true;
+    byId("media").hidden = true;
+    byId("clearBtn").hidden = !url.value;
+    status();
+    updateChoices();
+    if (validLink()) timer = setTimeout(lookupFormats, 450);
 }
 
-function setProgress(pct, speed, eta) {
-    const percent = Math.min(Math.max(pct || 0, 0), 100);
-
-    if (progressBar) progressBar.style.width = `${percent}%`;
-
-    const s = speed ? ` • ${speed}` : "";
-    const e = eta ? ` • ETA ${eta}` : "";
-    setStatus(`Downloading… ${percent.toFixed(1)}%${s}${e}`);
-}
-
-/* ------------------------ BUTTON STATES ------------------------ */
-
-function showCancelButton() {
-    cancelBtn.style.display = "inline-flex";
-    cancelBtn.disabled = false;
-}
-function hideCancelButton() {
-    cancelBtn.style.display = "none";
-    cancelBtn.disabled = true;
-}
-function showShowButton() {
-    showBtn.style.display = "inline-flex";
-    showBtn.disabled = false;
-}
-function hideShowButton() {
-    showBtn.style.display = "none";
-    showBtn.disabled = true;
-}
-
-/* ------------------------ DOWNLOAD ------------------------ */
-
-async function download() {
-    const url = urlEl.value.trim();
-    const type = typeEl.value;
-
-    if (!url) {
-        alert("Paste a video link first.");
-        return;
-    }
-
-    // current selected format (if any)
-    const format = qualityEl.disabled ? "" : qualityEl.value;
-
-    // hasAudio flag for backend merge logic
-    let hasAudio = true;
-    if (type === "mp4" && qualityEl.selectedOptions.length) {
-        hasAudio = qualityEl.selectedOptions[0].dataset.hasAudio === "1";
-    }
-
-    downloadBtn.disabled = true;
-    hideShowButton();
-    showCancelButton();
-    resetProgress();
-    setStatus("Starting download...");
-
+url.addEventListener("input", linkChanged);
+byId("retryBtn").onclick = lookupFormats;
+form.elements.type.forEach(radio => radio.addEventListener("change", () => updateChoices()));
+byId("clearBtn").onclick = () => {
+    url.value = "";
+    linkChanged();
+    url.focus();
+};
+byId("pasteBtn").onclick = async () => {
     try {
-        const res = await fetch("/api/download", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ url, type, format, hasAudio })
-        });
+        const text = (await navigator.clipboard.readText()).trim();
+        if (!text) return status("Copy a video link first.");
+        url.value = text;
+        linkChanged();
+        if (!validLink()) status("Paste a complete HTTP or HTTPS link.", "error");
+    } catch {
+        url.focus();
+        status(`Press ${isMac ? "⌘V" : "Ctrl+V"} to paste the link.`);
+    }
+};
 
-        const data = await res.json();
-        if (!data.ok || !data.jobId) {
-            setStatus(data.error || "Failed to start download.");
-            downloadBtn.disabled = false;
-            hideCancelButton();
+function setBusy(value) {
+    busy = value;
+    for (const element of [download, url, byId("pasteBtn"), byId("clearBtn"), byId("options")]) {
+        element.disabled = value;
+    }
+    download.querySelector("span").textContent = value ? "Downloading…" : "Download";
+    cancel.hidden = true;
+    cancel.disabled = false;
+}
+
+function followJob(jobId) {
+    activeJob = jobId;
+    cancel.hidden = false;
+    const events = new EventSource("/api/progress/" + jobId);
+    function finish() {
+        events.close();
+        activeJob = undefined;
+        setBusy(false);
+    }
+    events.onmessage = event => {
+        const data = JSON.parse(event.data);
+        if (data.type === "progress") {
+            if (data.percent > 0) progress.value = data.percent;
+            const info = [data.percent ? data.percent.toFixed(1) + "%" : "Starting download…", data.speed];
+            if (data.eta) info.push(data.eta + " left");
+            status(info.filter(Boolean).join("  ·  "), "progress");
             return;
         }
-
-        currentJobId = data.jobId;
-
-        // subscribe to SSE progress
-        const ev = new EventSource(`/api/progress/${currentJobId}`);
-        currentEventSource = ev;
-
-        ev.onmessage = (msg) => {
-            const e = JSON.parse(msg.data);
-
-            if (e.type === "progress") {
-                setProgress(e.percent, e.speed, e.eta);
-            }
-
-            if (e.type === "done") {
-                if (progressBar) progressBar.style.width = "100%";
-                setStatus("Complete ✅");
-
-                lastFilePath = e.filePath || null;
-                if (lastFilePath) showShowButton();
-
-                ev.close();
-                currentEventSource = null;
-                hideCancelButton();
-                downloadBtn.disabled = false;
-                currentJobId = null;
-            }
-
-            if (e.type === "cancelled") {
-                setStatus("Cancelled ❌");
-                if (progressBar) progressBar.style.width = "0%";
-
-                ev.close();
-                currentEventSource = null;
-                hideCancelButton();
-                downloadBtn.disabled = false;
-                currentJobId = null;
-            }
-
-            if (e.type === "error") {
-                setStatus("Download failed.");
-                ev.close();
-                currentEventSource = null;
-                hideCancelButton();
-                downloadBtn.disabled = false;
-                currentJobId = null;
-            }
-        };
-
-        ev.onerror = () => {
-            setStatus("Lost connection. Download may still be running.");
-            ev.close();
-            currentEventSource = null;
-            hideCancelButton();
-            downloadBtn.disabled = false;
-            currentJobId = null;
-        };
-
-    } catch (err) {
-        setStatus("Download error.");
-        downloadBtn.disabled = false;
-        hideCancelButton();
-        currentJobId = null;
-    }
+        finish();
+        if (data.type === "done") {
+            lastFile = data.filePath;
+            show.hidden = false;
+            status("Saved to " + byId("folderName").textContent, "success");
+        } else if (data.type === "cancelled") {
+            status("Download cancelled.");
+        } else {
+            showError(new Error(data.message || "Download failed. Try again."));
+        }
+    };
+    events.onerror = () => {
+        if (events.readyState === EventSource.CONNECTING) {
+            status("Reconnecting to download…", "progress");
+            return;
+        }
+        finish();
+        status("Lost the download status. Check the destination folder.", "error");
+    };
 }
 
-/* ------------------------ CANCEL ------------------------ */
-
-async function cancelDownload() {
-    if (!currentJobId) return;
-
-    cancelBtn.disabled = true;
-    setStatus("Cancelling...");
-
+form.onsubmit = async event => {
+    event.preventDefault();
+    if (busy) return;
+    if (!validLink()) {
+        url.focus();
+        return status("Enter a complete HTTP or HTTPS video link.", "error");
+    }
+    stopLookup();
+    const request = {
+        url: url.value.trim(),
+        type: form.elements.type.value,
+        format: quality.value,
+        hasAudio: quality.selectedOptions[0]?.dataset.hasAudio === "true"
+    };
+    setBusy(true);
+    show.hidden = true;
+    progress.removeAttribute("value");
+    status("Starting download…", "progress");
     try {
-        await fetch(`/api/cancel/${currentJobId}`, { method: "POST" });
-    } catch {
-        setStatus("Cancel failed.");
-        cancelBtn.disabled = false;
+        const data = await post("download", request);
+        followJob(data.jobId);
+    } catch (error) {
+        setBusy(false);
+        showError(error);
     }
-}
+};
 
-/* ------------------------ SHOW IN FOLDER ------------------------ */
-
-async function showInFolder() {
-    if (!lastFilePath) return;
-
+cancel.onclick = async () => {
+    const id = activeJob;
+    cancel.disabled = true;
+    status("Cancelling…");
     try {
-        await fetch("/api/reveal", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ filePath: lastFilePath })
-        });
-    } catch {
-        // silent fail; OS should still have file in Downloads
+        await post("cancel/" + id);
+    } catch (error) {
+        if (activeJob === id) {
+            cancel.disabled = false;
+            showError(error);
+        }
     }
-}
+};
+show.onclick = () => post("reveal", { filePath: lastFile }).catch(showError);
 
-// Expose functions globally for inline onclick handlers
-window.download = download;
-window.cancelDownload = cancelDownload;
-window.showInFolder = showInFolder;
+let sites;
+const search = byId("siteSearch");
+function renderSites() {
+    const query = search.value.trim().toLowerCase();
+    const matches = sites.filter(site => site.toLowerCase().includes(query));
+    byId("sitesList").replaceChildren(...(matches.length ? matches : ["No matching sites"]).map(site => {
+        const li = document.createElement("li");
+        li.textContent = site;
+        return li;
+    }));
+    byId("sitesList").scrollTop = 0;
+}
+byId("sitesBtn").onclick = async () => {
+    search.value = "";
+    byId("sites").showModal();
+    if (!sites) {
+        try {
+            const response = await fetch("sites.md");
+            if (!response.ok) throw new Error();
+            const lines = (await response.text()).split("\n");
+            sites = lines.filter(line => !line.includes("Currently broken"))
+                .map(line => line.match(/\*\*([^*]+)\*\*/)?.[1]).filter(Boolean);
+        } catch {
+            byId("sitesList").textContent = "Couldn’t load the list. Close and try again.";
+            return;
+        }
+    }
+    renderSites();
+};
+search.oninput = () => { if (sites) renderSites(); };
+byId("aboutBtn").onclick = () => byId("about").showModal();
+document.addEventListener("keydown", event => {
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "l" && !busy && !document.querySelector("dialog[open]")) {
+        event.preventDefault();
+        url.focus();
+        url.select();
+    }
+});

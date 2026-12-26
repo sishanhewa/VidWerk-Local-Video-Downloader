@@ -1,6 +1,6 @@
 {
   "name": "VidWerk",
-  "version": "2.1.5",
+  "version": "3.0.0",
   "description": "Local Video Downloader (yt-dlp + ffmpeg) for MP4/MP3 with live progress.",
   "author": "sishanhewa",
   "main": "main.js",
@@ -12,6 +12,7 @@
   },
 
   "scripts": {
+    "predev": "node prepare-tools.js",
     "dev": "electron .",
     "dist": "electron-builder",
     "dist:mac:arm": "electron-builder --mac dmg --arm64",
@@ -33,9 +34,7 @@
     "productName": "VidWerk",
 
     "asar": true,
-    "asarUnpack": [
-      "bin/**"
-    ],
+    "beforePack": "./prepare-tools.js",
 
     "files": [
       "main.js",
@@ -45,14 +44,8 @@
       "package.json"
     ],
 
-    "extraResources": [
-      {
-        "from": "bin/",
-        "to": "bin/"
-      }
-    ],
-
     "mac": {
+      "extraResources": [{ "from": ".cache/tools/darwin-${arch}", "to": "bin" }],
       "target": ["dmg"],
       "artifactName": "VidWerk-${version}-${arch}.dmg",
       "icon": "assets/icon.icns",
@@ -67,6 +60,7 @@
     },
 
     "win": {
+      "extraResources": [{ "from": ".cache/tools/win-${arch}", "to": "bin" }],
       "target": ["nsis"],
       "artifactName": "VidWerk-Setup-${version}.exe",
       "icon": "assets/icon.ico"
