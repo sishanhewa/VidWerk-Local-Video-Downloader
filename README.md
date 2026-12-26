@@ -1,170 +1,82 @@
-# 🎥 VidWerk 3 – Local Video Downloader
+<p align="center">
+  <img src="assets/icon.png" alt="" width="112">
+</p>
 
----
+<h1 align="center">VidWerk 3</h1>
 
-A lightweight cross-platform desktop downloader built with **yt-dlp**.  
-Download videos or audio from YouTube, Facebook, Instagram, TikTok and **1000+ supported sites** — with clean quality options, progress tracking, and audio‑merged MP4 output.
+<p align="center">Save videos as MP4 or extract audio as MP3 on macOS and Windows.</p>
 
----
+<p align="center">
+  <a href="https://github.com/sishanhewa/VidWerk-Local-Video-Downloader/releases">Releases</a> ·
+  <a href="#run-version-3-from-source">Run from source</a> ·
+  <a href="#troubleshooting">Troubleshooting</a> ·
+  <a href="LICENSE">MIT license</a>
+</p>
 
-## 🖼️ Screenshot
+<p align="center">
+  <img src="assets/screenshots/vidwerk-3.png" width="48%" alt="VidWerk 3 in light mode with MP4 selected and Downloads as the destination">
+  <img src="assets/screenshots/vidwerk-3-dark.png" width="48%" alt="VidWerk 3 in dark mode with video, audio and quality controls">
+</p>
 
-![VidWerk 3 with video and audio options](assets/screenshots/vidwerk-3.png)
+## Get VidWerk
 
----
+**Version 3.0.0 is available from source on `main`.** The latest published installer at the time of this update is [v2.1.5](https://github.com/sishanhewa/VidWerk-Local-Video-Downloader/releases/tag/v2.1.5). Check the [Releases page](https://github.com/sishanhewa/VidWerk-Local-Video-Downloader/releases) for newer builds.
 
-## ✅ Features
+- **Mac** — Choose the `arm64.dmg` file for Apple silicon or the `x64.dmg` file for Intel. Open the disk image and drag VidWerk to Applications.
+- **Windows** — Open the VidWerk setup executable and choose an installation folder.
 
-- **Desktop App UI (Electron)** — no browser required
-- **MP4 + MP3 downloads**
-- **Clean quality picker (1080p / 720p / 480p etc.)**
-- **Auto-merge best audio into MP4** so every video has sound
-- **Live progress** (percent / speed / ETA)
-- **Cancel download anytime**
-- **Duplicate downloads allowed** (auto-renames)
-- **Show in folder after download**
-- **Choose a destination folder** for the current session
-- **Light and dark appearances** follow the system setting
-- **Bundled yt-dlp, Node.js and FFmpeg** with native Apple Silicon support
+## Download a video or audio track
 
----
+1. Copy a video link and click **Paste**. Press **⌘L** on Mac or **Ctrl+L** on Windows to focus the link field.
+2. Choose **Video MP4** or **Audio MP3**. Keep **Best available** or choose a resolution limit before the format check finishes. Once the link loads, you can select a specific stream.
+3. Click the folder beside **Save to** to change the destination for this session. VidWerk starts in Downloads.
+4. Click **Download**. Watch the transfer speed and time remaining, or click **Cancel** to stop. Use **Show in Finder** or **Show in Folder** to locate the finished file.
 
-## 📥 Download
+Open **Supported sites** to search the list of extractors. Availability depends on the site and the individual video.
 
-[Browse published installers on GitHub](https://github.com/sishanhewa/VidWerk-Local-Video-Downloader/releases). The development branch may be ahead of the latest installer.
+## What changed in version 3
 
----
+- A single window groups the format, quality and destination controls. The interface follows your system’s light or dark appearance.
+- A link preview shows the title and duration. You can start downloading while VidWerk checks for more quality options.
+- VidWerk prefers direct streams at the same resolution and downloads up to six fragments at a time on supported segmented streams. It reuses recent format checks to avoid repeating the lookup.
+- The Apple silicon build includes native FFmpeg and FFprobe. The downloader and its JavaScript runtime ship with the app.
+- Each launch uses an available loopback port. A download reports success after VidWerk saves a nonempty file in the selected folder.
 
-## 🍎 macOS First-Run Fix (Important)
+## Run version 3 from source
 
-Because the app bundles CLI binaries, macOS Gatekeeper may block it.
+Use Git, Node.js 22 with npm, curl and tar on macOS or 64-bit Windows. The first run needs an internet connection to fetch the platform tools.
 
-### Step 1 — Open anyway
-1. Open the app once (it will warn)
-2. Go to: **System Settings → Privacy & Security**
-3. Scroll down and click **“Open Anyway”**
-4. Re-open the app
-
-### Step 2 — Allow yt-dlp binaries (if prompted)
-If macOS blocks yt-dlp or ffmpeg:
-1. Open them once from inside the app  
-2. Repeat **Privacy & Security → Open Anyway**
-
----
-
-## 🪟 Windows First-Run Note (SmartScreen)
-
-Because the app isn’t code‑signed yet, Windows SmartScreen may block it on first run. Here’s how to bypass safely:
-
-1. When the blue SmartScreen window appears, click **More info**.
-2. Click **Run anyway**.
-3. If Windows asks for permission (UAC prompt), click **Yes**.
-
-### If you downloaded from GitHub and still see a block
-Sometimes Windows marks files from the internet as “unsafe.” You can unblock it:
-
-1. Right‑click the installer `.exe` → **Properties**.
-2. At the bottom, check **Unblock**.
-3. Click **Apply** → **OK**.
-4. Run the installer again.
-
-> Tip: Downloading from the official GitHub **Releases** page reduces false warnings.
-
----
-
-## ⚙️ Development Setup (IntelliJ / Any IDE)
-
-### 1. Clone repo
-```bash
+```sh
 git clone https://github.com/sishanhewa/VidWerk-Local-Video-Downloader.git
 cd VidWerk-Local-Video-Downloader
-```
-
-### 2. Install dependencies
-```bash
 npm ci
-```
-
-### 3. Run in dev mode
-
-The first launch or build uses curl and tar to prepare the target platform’s tools. VidWerk verifies downloaded files against the SHA-256 checksums in `prepare-tools.js` and caches them in `.cache/`.
-```bash
 npm run dev
 ```
 
----
+The development and packaging commands run [prepare-tools.js](prepare-tools.js). It verifies downloaded archives against pinned SHA-256 checksums and stages the executables in `.cache/tools/`. Packaged apps include the tools for their target platform.
 
-## 📦 Build Installers
+### Build an installer
 
-### macOS (Apple Silicon)
-```bash
-npm run dist:mac:arm
-```
+Run the command for your target on the corresponding operating system. Electron Builder writes the installer to `dist/`.
 
-### macOS (Intel)
-```bash
-npm run dist:mac:intel
-```
+| Target | Command |
+| --- | --- |
+| macOS · Apple silicon | `npm run dist:mac:arm` |
+| macOS · Intel | `npm run dist:mac:intel` |
+| Windows · x64 | `npm run dist:win` |
 
-### Windows EXE
-```bash
-npm run dist:win
-```
+## Troubleshooting
 
-Installers will appear in:
-```
-dist/
-```
+**The format check is taking a while.** Choose a resolution limit and click **Download** immediately. If the check times out, click **Check again**. Some videos require sign-in or restrict access.
 
----
+**The download is slow.** Compare the available sizes in **Quality**. A lower resolution often reduces the transfer substantially. Server limits and your network also affect speed. Sizes may be estimates and a separate audio track can increase the final file size.
 
-## 📂 Folder Structure
+**The download failed.** Expand **Show details** when available. For a save error, check free space and select a writable folder. If a development build reports a missing tool, run `npm run dev` again to prepare the dependencies.
 
-```
-VidWerk-Local-Video-Downloader/
-├─ assets/              # icons (.png / .icns / .ico)
-├─ bin/
-│  ├─ mac/              # Intel Mac FFmpeg
-│  └─ win/              # Windows FFmpeg
-├─ prepare-tools.js     # prepare verified platform binaries
-├─ public/              # frontend UI
-│  ├─ index.html
-│  ├─ app.js
-│  └─ styles.css
-├─ server/
-│  └─ api.js            # express + yt-dlp backend
-├─ main.js              # electron main process
-├─ package.json
-└─ README.md
-```
+## Credits
 
----
+Developed by **Sishan Hewapathirana** · [GitHub](https://github.com/sishanhewa) · [Instagram](https://instagram.com/sishan.a) · [Email](mailto:sishanhewapathirana@gmail.com)
 
-## 🛠 Troubleshooting
+Built with [Electron](https://www.electronjs.org/), [yt-dlp](https://github.com/yt-dlp/yt-dlp), [Node.js](https://nodejs.org/) and [FFmpeg](https://ffmpeg.org/). VidWerk’s source uses the [MIT license](LICENSE). Bundled tools retain their respective licenses.
 
-### A download failed
-
-Expand **Show details** for the error from the downloader. For a save error, choose a writable folder with enough free space and retry.
-
-### Formats missing size?
-Some formats don’t report size.  
-We estimate size using bitrate + duration, so you should still see sizes for most entries.
-
-### Cancel leaves temp files?
-VidWerk cleans up temporary files after the cancelled downloader exits.
-
----
-
-## 👨‍💻 Developed By
-
-**Sishan Hewapathirana**
-
-- GitHub: https://github.com/sishanhewa  
-- Instagram: https://instagram.com/sishan.a  
-- Email: sishanhewapathirana@gmail.com  
-
----
-
-## ⭐ Support
-If you like this project, give it a star ⭐  
-Feature requests and PRs are welcome!
+[Report an issue](https://github.com/sishanhewa/VidWerk-Local-Video-Downloader/issues) or open a pull request to contribute.

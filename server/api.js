@@ -4,6 +4,7 @@ const path = require("path");
 const os = require("os");
 const fs = require("fs");
 const crypto = require("crypto");
+const { createInterface } = require("node:readline");
 
 // -------------------- FORMATS CACHE (speed-up) --------------------
 // Cache formats per-URL for a short time so repeated pastes load instantly.
@@ -15,12 +16,16 @@ function getCachedFormats(url) {
         formatCache.delete(url);
         return null;
     }
-    return c.data;
+    return c;
 }
-function setCachedFormats(url, data) {
+function setCachedFormats(url, data, info) {
+    // Keep signed media URLs in memory only. Never pass them to the renderer.
+    if (info.is_live || info.is_upcoming) return;
+    if (formatCache.size >= 4) formatCache.delete(formatCache.keys().next().value);
     formatCache.set(url, {
-        expires: Date.now() + 10 * 60 * 1000, // 10 minutes
-        data
+        expires: Date.now() + 3 * 60 * 1000,
+        data,
+        info: JSON.stringify(info)
     });
 }
 
@@ -231,7 +236,7 @@ app.post("/api/formats", (req, res) => {
 
     // ✅ return cached formats instantly if available
     const cached = getCachedFormats(url);
-    if (cached) return res.json(cached);
+    if (cached) return res.json(cached.data);
 
     const { ytdlp, runtimeArgs } = getBinaries();
     const proc = spawn(ytdlp, [...runtimeArgs, "-j", "--skip-download", "--socket-timeout", "12", "--extractor-retries", "1", "--", url], {
@@ -314,10 +319,11 @@ app.post("/api/formats", (req, res) => {
                 rawVideo.push({
                     id,
                     ext,
+                    direct: ["https", "http"].includes(f.protocol),
+                    h264: /^avc|^h264/.test(f.vcodec),
                     hasAudio,
                     heightStd,
                     fps,
-                    filesizeBytes,
                     sizeMiB
                 });
             }
@@ -330,27 +336,20 @@ app.post("/api/formats", (req, res) => {
             }
         }
 
-        // Pick best format per tier
+        // Prefer a direct file over hundreds of small HLS requests at the same resolution.
+        function score(video) {
+            let points = video.direct ? 1000 : 0;
+            if (video.ext === "MP4") points += 500;
+            if (video.h264) points += 250;
+            if (video.hasAudio) points += 100;
+            return points + video.fps / 10;
+        }
         const byTier = new Map();
         for (const v of rawVideo) {
             if (!v.heightStd) continue;
 
             const existing = byTier.get(v.heightStd);
-            if (!existing) {
-                byTier.set(v.heightStd, v);
-                continue;
-            }
-
-            const score = (x) => {
-                let s = 0;
-                if (x.ext === "MP4") s += 1000;
-                if (x.hasAudio) s += 100;
-                if (x.filesizeBytes) s += Math.min(x.filesizeBytes / (1024 * 1024), 500);
-                s += x.fps / 10;
-                return s;
-            };
-
-            if (score(v) > score(existing)) {
+            if (!existing || score(v) > score(existing)) {
                 byTier.set(v.heightStd, v);
             }
         }
@@ -368,7 +367,7 @@ app.post("/api/formats", (req, res) => {
         audio.sort((a, b) => b.label.localeCompare(a.label));
 
         const payload = { ok: true, video, audio, title: info.title, duration: durationSec };
-        setCachedFormats(url, payload);
+        setCachedFormats(url, payload, info);
         res.json(payload);
     });
 });
@@ -415,9 +414,13 @@ function finishJob(jobId, result) {
 }
 
 function parseProgress(line) {
-    const m = line.match(/\[download\]\s+(\d{1,3}\.?\d*)%.*?at\s+([^\s]+).*?ETA\s+([0-9:]+)/i);
-    if (!m) return null;
-    return { percent: Number(m[1]), speed: m[2], eta: m[3] };
+    if (!line.startsWith("vidwerk|")) return null;
+    const [, percent, speed, eta] = line.split("|").map(value => value.trim());
+    return {
+        percent: parseFloat(percent) || 0,
+        speed: speed?.includes("/s") ? speed : "",
+        eta: /^[0-9:]+$/.test(eta) ? eta : ""
+    };
 }
 
 /* -------------------- SSE PROGRESS -------------------- */
@@ -481,7 +484,7 @@ app.post("/api/download", (req, res) => {
     }
     const downloadsDir = downloadFolder();
     const { ytdlp, runtimeArgs } = getBinaries();
-
+    const cached = getCachedFormats(url);
 
     const jobId = newJob();
     const job = jobs[jobId];
@@ -499,6 +502,10 @@ app.post("/api/download", (req, res) => {
         ...runtimeArgs,
         "-P", job.tempDir,
         "--newline",
+        "--concurrent-fragments", "6",
+        "--buffer-size", "256K",
+        "--progress-delta", "0.3",
+        "--progress-template", "download:vidwerk|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
         "--trim-filenames", "180",
 
         // always unique filename per run
@@ -516,10 +523,11 @@ app.post("/api/download", (req, res) => {
         } else if (format) {
             args.push("-f", hasAudio ? format : `${format}+ba[ext=m4a]/${format}+ba/${format}`);
         }
-        args.push("-S", "vcodec:h264,acodec:aac", "--merge-output-format", "mp4", "--remux-video", "mp4");
+        args.push("-S", "res,proto,vcodec:h264,acodec:aac", "--merge-output-format", "mp4", "--remux-video", "mp4");
     }
 
-    args.push("--", url);
+    if (cached) args.push("--load-info-json", "-");
+    else args.push("--", url);
     const proc = spawn(ytdlp, args, {
         env,
         detached: process.platform !== "win32"
@@ -529,16 +537,17 @@ app.post("/api/download", (req, res) => {
     let stderr = "";
     let spawnError;
     proc.on("error", error => { spawnError = error; });
+    proc.stdin.on("error", error => {
+        if (error.code !== "EPIPE") spawnError = error;
+    });
+    proc.stdin.end(cached?.info);
     res.json({ ok: true, jobId });
 
-    proc.stdout.on("data", d => {
-        for (const line of d.toString().split("\n").filter(Boolean)) {
-            const p = parseProgress(line);
-            if (p) {
-                job.progress = p;
-                push(jobId, { type: "progress", ...p });
-            }
-        }
+    createInterface({ input: proc.stdout }).on("line", line => {
+        const progress = parseProgress(line);
+        if (!progress) return;
+        job.progress = progress;
+        push(jobId, { type: "progress", ...progress });
     });
 
     proc.stderr.on("data", d => {
@@ -554,6 +563,7 @@ app.post("/api/download", (req, res) => {
         let result;
         try {
             if (code !== 0) {
+                formatCache.delete(url);
                 throw new Error(spawnError?.message || stderr.trim() || "yt-dlp could not complete the download.");
             }
             const filePath = saveDownload(job.tempDir, downloadsDir, type);

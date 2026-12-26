@@ -62,6 +62,9 @@ function prepare(platform, arch) {
         const ffmpeg = verifiedAsset(release + "ffmpeg-darwin-arm64.gz",
             "8923876afa8db5585022d7860ec7e589af192f441c56793971276d450ed3bbfa");
         fs.writeFileSync(path.join(dest, "ffmpeg"), gunzipSync(fs.readFileSync(ffmpeg)));
+        const ffprobe = verifiedAsset(release + "ffprobe-darwin-arm64.gz",
+            "d986a8ec7b030899fe66a8a288ed809a3543338705a3ce178cfb85869c5d80be");
+        fs.writeFileSync(path.join(dest, "ffprobe"), gunzipSync(fs.readFileSync(ffprobe)), { mode: 0o755 });
         const license = verifiedAsset(release + "darwin-arm64.LICENSE",
             "cb48bf09a11f5fb576cddb0431c8f5ed0a60157a9ec942adffc13907cbe083f2");
         const readme = verifiedAsset(release + "darwin-arm64.README",
